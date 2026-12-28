@@ -1,0 +1,71 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/printserver — Persistent Alpine CUPS + Avahi + HTTPS Print Portal on JIDU6801
+
+START=98
+STOP=10
+
+ROOT=/mnt/printserver
+DATA=/mnt/printdata
+PRINTER_NAME=Ricoh_SP_210SU
+PPD=/usr/share/cups/model/ricoh-sp210su-verified.ppd
+
+is_mounted() {
+	grep -qs " $1 " /proc/mounts
+}
+
+mount_all() {
+	[ -e /dev/ubi1 ] || ubiattach -p /dev/mtd6 >/dev/null 2>&1 || true
+	mkdir -p "$ROOT" "$DATA"
+	is_mounted "$ROOT" || mount -t ubifs ubi1:printserver "$ROOT"
+	is_mounted "$DATA" || mount -t ubifs ubi0:printdata "$DATA"
+	mkdir -p "$ROOT/proc" "$ROOT/sys" "$ROOT/dev" "$ROOT/dev/pts" "$ROOT/tmp" \
+	         "$ROOT/run/dbus" "$ROOT/run/cups" "$ROOT/run/avahi-daemon"
+	is_mounted "$ROOT/proc" || mount -t proc proc "$ROOT/proc"
+	is_mounted "$ROOT/sys" || mount -t sysfs sys "$ROOT/sys"
+	is_mounted "$ROOT/dev" || mount -o bind /dev "$ROOT/dev"
+	is_mounted "$ROOT/dev/pts" || mount -o bind /dev/pts "$ROOT/dev/pts"
+	is_mounted "$ROOT/tmp" || mount -o bind /tmp "$ROOT/tmp"
+	is_mounted "$ROOT/usr/share/ghostscript" || mount -o bind "$DATA/ghostscript" "$ROOT/usr/share/ghostscript"
+	is_mounted "$ROOT/usr/share/fonts" || mount -o bind "$DATA/fonts" "$ROOT/usr/share/fonts"
+	mkdir -p /tmp/cups-spool /tmp/cups-cache /tmp/cups-tmp /tmp/cups-log
+	chmod 777 /tmp/cups-tmp
+	chmod 755 /tmp/cups-spool /tmp/cups-cache /tmp/cups-log
+	chroot "$ROOT" /bin/sh -c "chown lp:lp /tmp/cups-spool /tmp/cups-cache /tmp/cups-log /run/cups 2>/dev/null || true"
+}
+
+sync_printer_uri() {
+	URI=$(chroot "$ROOT" /usr/lib/cups/backend/usb 2>/dev/null | awk "/usb:\/\/RICOH/{print \$2; exit}")
+	if [ -n "$URI" ]; then
+		chroot "$ROOT" /usr/sbin/lpadmin -p "$PRINTER_NAME" -E -v "$URI" -P "$PPD" -u allow:all -o printer-is-shared=true >/dev/null 2>&1 || true
+		chroot "$ROOT" /usr/sbin/lpadmin -d "$PRINTER_NAME" >/dev/null 2>&1 || true
+	fi
+}
+
+ensure_fw() {
+	# Restrict CUPS (631), mDNS (5353), and HTTPS Portal (8088) strictly to private LAN subnets
+	iptables -C INPUT -i eth1 -s 192.168.0.0/24 -p tcp --dport 631 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i eth1 -s 192.168.0.0/24 -p tcp --dport 631 -j ACCEPT
+	iptables -C INPUT -i eth1 -s 192.168.0.0/24 -p udp --dport 5353 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i eth1 -s 192.168.0.0/24 -p udp --dport 5353 -j ACCEPT
+	iptables -C INPUT -i eth1 -s 192.168.0.0/24 -p tcp --dport 8088 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i eth1 -s 192.168.0.0/24 -p tcp --dport 8088 -j ACCEPT
+	iptables -C INPUT -i eth1 -s 192.168.1.0/24 -p tcp --dport 631 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i eth1 -s 192.168.1.0/24 -p tcp --dport 631 -j ACCEPT
+	iptables -C INPUT -i eth1 -s 192.168.1.0/24 -p tcp --dport 8088 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i eth1 -s 192.168.1.0/24 -p tcp --dport 8088 -j ACCEPT
+}
+
+start() {
+	mount_all
+	ensure_fw
+	chroot "$ROOT" /bin/sh -c "rm -f /run/dbus/dbus.pid /run/dbus/system_bus_socket && mkdir -p /run/dbus && dbus-uuidgen --ensure && dbus-daemon --system --fork"
+	chroot "$ROOT" /bin/sh -c "rm -f /run/avahi-daemon/pid && avahi-daemon -D"
+	chroot "$ROOT" /bin/sh -c "cupsd -c /etc/cups/cupsd.conf -s /etc/cups/cups-files.conf"
+	sleep 1
+	sync_printer_uri
+	if [ -f "$ROOT/opt/printportal/server/app.py" ]; then
+		chroot "$ROOT" /bin/sh -c "python3 -u /opt/printportal/server/app.py </dev/null >/tmp/cups-log/portal.log 2>&1 &"
+	fi
+}
+
+stop() {
+	killall python3 2>/dev/null || true
+	killall cupsd 2>/dev/null || true
+	killall avahi-daemon 2>/dev/null || true
+	killall dbus-daemon 2>/dev/null || true
+}

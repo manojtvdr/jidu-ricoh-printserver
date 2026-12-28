@@ -1,0 +1,38 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Backups & router dumps (NEVER commit)
+AirFiber-*/
+backup/
+*.bin
+*.env
+credentials.txt
+partitions.txt
+uboot_*.txt
+factory_*.txt
+
+# Keys & certs
+*.pem
+*.key
+*_rsa
+*_rsa.pub
+id_*
+
+# Downloaded archives & build artifacts
+*.tar.gz
+*.tgz
+*.apk
+*.prn
+*.ras
+*.gdi
+*.ddst
+*.sp210
+
+# Node / Python
+node_modules/
+web/dist/
+__pycache__/
+*.pyc
+.DS_Store

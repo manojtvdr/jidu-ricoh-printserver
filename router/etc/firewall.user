@@ -1,0 +1,12 @@
+# /etc/firewall.user — Auto-reapplied on every OpenWrt firewall reload
+# Persistent rules for direct ISP uplink on untagged eth1
+iptables -t nat -C POSTROUTING -o eth1 -j MASQUERADE 2>/dev/null || iptables -t nat -I POSTROUTING 1 -o eth1 -j MASQUERADE
+iptables -C FORWARD -i br-lan -o eth1 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i br-lan -o eth1 -j ACCEPT
+iptables -C FORWARD -i eth1 -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i eth1 -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+# Allow CUPS (631), mDNS (5353), and HTTPS Portal (8088) strictly from private home LAN subnets
+for NET in 192.168.0.0/24 192.168.1.0/24; do
+	iptables -C INPUT -i eth1 -s "$NET" -p tcp --dport 631 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i eth1 -s "$NET" -p tcp --dport 631 -j ACCEPT
+	iptables -C INPUT -i eth1 -s "$NET" -p udp --dport 5353 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i eth1 -s "$NET" -p udp --dport 5353 -j ACCEPT
+	iptables -C INPUT -i eth1 -s "$NET" -p tcp --dport 8088 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i eth1 -s "$NET" -p tcp --dport 8088 -j ACCEPT
+done
