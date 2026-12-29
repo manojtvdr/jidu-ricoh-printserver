@@ -126,7 +126,35 @@ def get_printer_status() -> dict:
             text=True,
             timeout=5,
         )
-        status["jobs"] = [line.strip() for line in jobs.stdout.splitlines() if line.strip()]
+        parsed_jobs = []
+        for line in jobs.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            m = re.match(r"^(\S+)\s+(.+?)\s+(\d+)\s+(.*)$", line)
+            if m:
+                parsed_jobs.append(
+                    {
+                        "id": m.group(1),
+                        "owner": m.group(2).strip(),
+                        "size": m.group(3),
+                        "submitted": m.group(4).strip(),
+                        "raw": line,
+                    }
+                )
+            else:
+                parts = line.split(None, 3)
+                parsed_jobs.append(
+                    {
+                        "id": parts[0] if len(parts) > 0 else line,
+                        "owner": parts[1] if len(parts) > 1 else "unknown",
+                        "size": parts[2] if len(parts) > 2 else "",
+                        "submitted": parts[3] if len(parts) > 3 else "",
+                        "raw": line,
+                    }
+                )
+        status["jobs"] = parsed_jobs
+        status["paused"] = status["state"] == "offline"
     except FileNotFoundError:
         status["state"] = "demo"
         status["message"] = "CUPS client (lpstat) not installed on this host"
@@ -174,6 +202,18 @@ class PrintPortalHandler(BaseHTTPRequestHandler):
             if not check_auth(self.headers):
                 return self.send_json(401, {"error": "Unauthorized"})
             return self.handle_print()
+        if parsed.path == "/api/jobs/cancel":
+            if not check_auth(self.headers):
+                return self.send_json(401, {"error": "Unauthorized"})
+            return self.handle_cancel_job()
+        if parsed.path == "/api/jobs/cancel-all":
+            if not check_auth(self.headers):
+                return self.send_json(401, {"error": "Unauthorized"})
+            return self.handle_cancel_all()
+        if parsed.path == "/api/printer/resume":
+            if not check_auth(self.headers):
+                return self.send_json(401, {"error": "Unauthorized"})
+            return self.handle_resume_printer()
         return self.send_json(404, {"error": "Not found"})
 
     def handle_login(self) -> None:
@@ -211,6 +251,59 @@ class PrintPortalHandler(BaseHTTPRequestHandler):
             200,
             {"token": token, "username": user, "expiresIn": SESSION_TTL},
         )
+
+    def handle_cancel_job(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(min(length, 2048)).decode("utf-8"))
+        except Exception:
+            return self.send_json(400, {"error": "Invalid JSON body"})
+        job_id = str(data.get("jobId", "")).strip()
+        if not re.fullmatch(rf"{re.escape(PRINTER_NAME)}-\d+", job_id):
+            return self.send_json(400, {"error": "Invalid job ID"})
+        try:
+            res = subprocess.run(
+                ["cancel", job_id],
+                env=get_cups_env(),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode != 0:
+                return self.send_json(500, {"error": (res.stderr or res.stdout or "cancel failed").strip()})
+            return self.send_json(200, {"ok": True, "message": f"Cancelled {job_id}"})
+        except Exception as exc:
+            return self.send_json(500, {"error": str(exc)})
+
+    def handle_cancel_all(self) -> None:
+        try:
+            res = subprocess.run(
+                ["cancel", "-a", PRINTER_NAME],
+                env=get_cups_env(),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode != 0:
+                return self.send_json(500, {"error": (res.stderr or res.stdout or "cancel-all failed").strip()})
+            return self.send_json(200, {"ok": True, "message": "All queued jobs cancelled and cleared."})
+        except Exception as exc:
+            return self.send_json(500, {"error": str(exc)})
+
+    def handle_resume_printer(self) -> None:
+        try:
+            res = subprocess.run(
+                ["cupsenable", PRINTER_NAME],
+                env=get_cups_env(),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode != 0:
+                return self.send_json(500, {"error": (res.stderr or res.stdout or "cupsenable failed").strip()})
+            return self.send_json(200, {"ok": True, "message": f"{PRINTER_NAME} resumed."})
+        except Exception as exc:
+            return self.send_json(500, {"error": str(exc)})
 
     def handle_print(self) -> None:
         try:

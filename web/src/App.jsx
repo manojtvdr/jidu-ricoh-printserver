@@ -31,6 +31,8 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [queueMsg, setQueueMsg] = useState(null);
 
   const fileInputRef = useRef(null);
 
@@ -55,7 +57,7 @@ export default function App() {
   useEffect(() => {
     if (!token) return;
     fetchStatus(token);
-    const id = setInterval(() => fetchStatus(token), 5000);
+    const id = setInterval(() => fetchStatus(token), 3000);
     return () => clearInterval(id);
   }, [token]);
 
@@ -109,6 +111,36 @@ export default function App() {
     setDragOver(false);
     const dropped = e.dataTransfer.files?.[0];
     if (dropped) handleFilePick(dropped);
+  };
+
+  const queueAction = async (path, body = null) => {
+    setQueueBusy(true);
+    setQueueMsg(null);
+    try {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        setQueueMsg({ type: 'error', text: data.error || 'Action failed' });
+      } else {
+        setQueueMsg({ type: 'success', text: data.message || 'Done' });
+      }
+      fetchStatus(token);
+    } catch {
+      setQueueMsg({ type: 'error', text: 'Network error while updating queue.' });
+    } finally {
+      setQueueBusy(false);
+    }
   };
 
   const handlePrint = async (e) => {
@@ -322,22 +354,75 @@ export default function App() {
 
         <section className="card">
           <div className="section-head">
-            <h2>Printer Status</h2>
+            <h2>Printer Status &amp; Queue</h2>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => fetchStatus(token)}>
               Refresh
             </button>
           </div>
           <p className="status-text">{status?.message || 'Checking printer status…'}</p>
+
+          {status?.paused && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm resume-btn"
+              disabled={queueBusy}
+              onClick={() => queueAction('/api/printer/resume')}
+            >
+              Resume Printer
+            </button>
+          )}
+
           <div className="queue-block">
-            <h3>Active Queue</h3>
+            <div className="section-head">
+              <h3>Active Queue ({status?.jobs?.length || 0})</h3>
+              {status?.jobs?.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={queueBusy}
+                  onClick={() => {
+                    if (window.confirm('Cancel all queued print jobs and clear spool data?')) {
+                      queueAction('/api/jobs/cancel-all');
+                    }
+                  }}
+                >
+                  Cancel All
+                </button>
+              )}
+            </div>
+
+            {queueMsg && (
+              <div className={`alert ${queueMsg.type === 'error' ? 'alert-error' : 'alert-ok'}`}>
+                {queueMsg.text}
+              </div>
+            )}
+
             {status?.jobs?.length ? (
-              <ul className="job-list">
-                {status.jobs.map((job) => (
-                  <li key={job}>{job}</li>
-                ))}
+              <ul className="job-list-cards">
+                {status.jobs.map((job) => {
+                  const id = typeof job === 'string' ? job : job.id;
+                  const owner = typeof job === 'string' ? '' : job.owner;
+                  const sizeKb = typeof job === 'string' ? '' : `${(Number(job.size) / 1024).toFixed(0)} KB`;
+                  return (
+                    <li key={id} className="job-item">
+                      <div className="job-meta">
+                        <strong>{id}</strong>
+                        {owner && <span className="muted">{owner} · {sizeKb}</span>}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={queueBusy}
+                        onClick={() => queueAction('/api/jobs/cancel', { jobId: id })}
+                      >
+                        Cancel
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             ) : (
-              <p className="muted">No active jobs.</p>
+              <p className="muted">No active jobs. Completed job data is cleared automatically.</p>
             )}
           </div>
         </section>
