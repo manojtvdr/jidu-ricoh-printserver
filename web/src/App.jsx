@@ -7,7 +7,9 @@ function StatusBadge({ state }) {
   const labels = {
     idle: 'Ready',
     printing: 'Printing',
-    offline: 'Offline',
+    scanning: 'Scanning',
+    warming: 'Warming Up',
+    offline: 'Off / Offline',
     demo: 'Demo Mode',
     unknown: 'Checking…',
   };
@@ -21,6 +23,7 @@ export default function App() {
   const [loginError, setLoginError] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
 
+  const [tab, setTab] = useState('print');
   const [status, setStatus] = useState(null);
   const [file, setFile] = useState(null);
   const [copies, setCopies] = useState(1);
@@ -33,6 +36,13 @@ export default function App() {
   const [feedback, setFeedback] = useState(null);
   const [queueBusy, setQueueBusy] = useState(false);
   const [queueMsg, setQueueMsg] = useState(null);
+
+  const [scanPages, setScanPages] = useState([]);
+  const [maxScanPages, setMaxScanPages] = useState(5);
+  const [scanMode, setScanMode] = useState('color');
+  const [scanDpi, setScanDpi] = useState('300');
+  const [scanning, setScanning] = useState(false);
+  const [scanMsg, setScanMsg] = useState(null);
 
   const fileInputRef = useRef(null);
 
@@ -54,10 +64,35 @@ export default function App() {
     }
   };
 
+  const fetchScans = async (activeToken) => {
+    if (!activeToken) return;
+    try {
+      const res = await fetch('/api/scans', {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        setScanPages(data.pages || []);
+        setMaxScanPages(data.maxPages || 5);
+        setScanning(Boolean(data.scanning));
+      }
+    } catch {
+      // ignore transient errors
+    }
+  };
+
   useEffect(() => {
     if (!token) return;
     fetchStatus(token);
-    const id = setInterval(() => fetchStatus(token), 3000);
+    fetchScans(token);
+    const id = setInterval(() => {
+      fetchStatus(token);
+      fetchScans(token);
+    }, 3000);
     return () => clearInterval(id);
   }, [token]);
 
@@ -140,6 +175,120 @@ export default function App() {
       setQueueMsg({ type: 'error', text: 'Network error while updating queue.' });
     } finally {
       setQueueBusy(false);
+    }
+  };
+
+  const handleScan = async () => {
+    setScanning(true);
+    setScanMsg(null);
+    try {
+      const res = await fetch('/api/scan', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ mode: scanMode, dpi: scanDpi }),
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        setScanMsg({ type: 'error', text: data.error || 'Scan failed.' });
+        return;
+      }
+      setScanPages(data.pages || []);
+      setMaxScanPages(data.maxPages || 5);
+      setScanMsg({
+        type: 'success',
+        text: `Page ${data.pages.length}/${data.maxPages || 5} scanned (${data.page.mode}, ${data.page.dpi} DPI).`,
+      });
+    } catch {
+      setScanMsg({ type: 'error', text: 'Network error while scanning.' });
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleStopScan = async () => {
+    try {
+      const res = await fetch('/api/scan/stop', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        setScanMsg({ type: 'error', text: 'Scan stopped.' });
+      }
+    } catch {
+      // ignore
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleDeleteScan = async (id) => {
+    setScanMsg(null);
+    const res = await fetch('/api/scans/delete', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setScanPages(data.pages || []);
+    }
+  };
+
+  const handleClearScans = async () => {
+    if (!window.confirm('Clear all scanned pages from router memory?')) return;
+    setScanMsg(null);
+    const res = await fetch('/api/scans/clear', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      setScanPages([]);
+      setScanMsg({ type: 'success', text: 'Cleared all scanned pages and freed router memory.' });
+    }
+  };
+
+  const handleDownload = async (url, filename) => {
+    setScanMsg(null);
+    try {
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      if (!res.ok) {
+        let errText = 'Download failed.';
+        try {
+          const data = await res.json();
+          errText = data.error || errText;
+        } catch {
+          // ignore
+        }
+        setScanMsg({ type: 'error', text: errText });
+        return;
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    } catch {
+      setScanMsg({ type: 'error', text: 'Download failed. Please try again.' });
     }
   };
 
@@ -250,6 +399,24 @@ export default function App() {
         </div>
       </header>
 
+      <nav className="tabs" role="tablist">
+        <button
+          type="button"
+          className={`tab ${tab === 'print' ? 'active' : ''}`}
+          onClick={() => setTab('print')}
+        >
+          Print
+        </button>
+        <button
+          type="button"
+          className={`tab ${tab === 'scan' ? 'active' : ''}`}
+          onClick={() => setTab('scan')}
+        >
+          Scan {scanPages.length > 0 ? `(${scanPages.length}/${maxScanPages})` : ''}
+        </button>
+      </nav>
+
+      {tab === 'print' ? (
       <main className="grid">
         <section className="card">
           <h2>Upload &amp; Print</h2>
@@ -427,6 +594,130 @@ export default function App() {
           </div>
         </section>
       </main>
+      ) : (
+      <main className="grid">
+        <section className="card">
+          <h2>Flatbed Scanner</h2>
+          <div className="stack">
+            <p className="muted">
+              Place a document face-down on the Ricoh SP 210SU glass, then tap <strong>Scan Page</strong>.
+              Up to <strong>{maxScanPages} pages</strong> per document (stored temporarily in RAM).
+            </p>
+            <div className="options-row">
+              <label className="field">
+                <span>Color Mode</span>
+                <select value={scanMode} onChange={(e) => setScanMode(e.target.value)}>
+                  <option value="color">Color</option>
+                  <option value="gray">Grayscale</option>
+                </select>
+              </label>
+              <label className="field">
+                <span>Resolution</span>
+                <select value={scanDpi} onChange={(e) => setScanDpi(e.target.value)}>
+                  <option value="300">300 DPI (Recommended)</option>
+                  <option value="600">600 DPI (Detailed, slower)</option>
+                </select>
+              </label>
+            </div>
+
+            {scanPages.length >= maxScanPages && (
+              <div className="alert alert-ok">
+                Batch full ({maxScanPages}/{maxScanPages} pages). Download as PDF/JPEG below or click <strong>Clear All</strong> to start a new document.
+              </div>
+            )}
+
+            {scanMsg && (
+              <div className={`alert ${scanMsg.type === 'error' ? 'alert-error' : 'alert-ok'}`}>
+                {scanMsg.text}
+              </div>
+            )}
+
+            {scanning && (
+              <div className="scan-anim-box" role="status" aria-live="polite">
+                <div className="scan-sheet">
+                  <div className="scan-line" />
+                  <div className="scan-lines-bg" />
+                </div>
+                <span className="scan-anim-label">Scanning document… please keep the lid closed</span>
+              </div>
+            )}
+
+            {scanning ? (
+              <button type="button" className="btn btn-danger" onClick={handleStopScan}>
+                Stop Scan
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={scanPages.length >= maxScanPages}
+                onClick={handleScan}
+              >
+                Scan Page ({scanPages.length}/{maxScanPages})
+              </button>
+            )}
+          </div>
+        </section>
+
+        <section className="card">
+          <div className="section-head">
+            <h2>Scanned Pages ({scanPages.length}/{maxScanPages})</h2>
+            {scanPages.length > 0 && (
+              <button type="button" className="btn btn-danger btn-sm" onClick={handleClearScans}>
+                Clear All
+              </button>
+            )}
+          </div>
+
+          {scanPages.length > 0 && (
+            <div className="scan-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => handleDownload('/api/scans/pdf', `scan_${scanPages.length}pages.pdf`)}
+              >
+                Download All as PDF
+              </button>
+            </div>
+          )}
+
+          {scanPages.length ? (
+            <div className="scan-grid">
+              {scanPages.map((p, idx) => (
+                <div key={p.id} className="scan-card">
+                  <img
+                    src={`/api/scans/${p.id}/jpg?token=${encodeURIComponent(token)}`}
+                    alt={`Scanned page ${idx + 1}`}
+                  />
+                  <div className="scan-meta">
+                    <strong>Page {idx + 1}</strong>
+                    <span className="muted">{p.mode} · {p.dpi} DPI · {(p.size / 1024).toFixed(0)} KB</span>
+                  </div>
+                  <div className="scan-btn-row">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => handleDownload(`/api/scans/${p.id}/jpg?dl=1`, `scan_page_${idx + 1}.jpg`)}
+                    >
+                      JPEG
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => handleDeleteScan(p.id)}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="muted">No scanned pages yet. Scans are kept in RAM only and cleared when you click Clear All.</p>
+          )}
+        </section>
+      </main>
+      )}
     </div>
   );
 }

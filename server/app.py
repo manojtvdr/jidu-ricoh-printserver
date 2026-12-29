@@ -13,12 +13,14 @@ import re
 import secrets
 import shutil
 import ssl
+import struct
 import subprocess
 import tempfile
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIST = BASE_DIR / "web" / "dist"
@@ -52,6 +54,14 @@ TLS_KEY = os.environ.get("TLS_KEY", "")
 ALLOWED_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".txt"}
 ALLOWED_PAPER_SIZES = {"A4", "Letter", "Legal", "A5", "A6", "B5", "Executive"}
 
+SCAN_DIR = Path(os.environ.get("SCAN_DIR", "/tmp/scans"))
+SCAN_BIN = os.environ.get("SCAN_BIN", "/usr/local/bin/sp210-scan")
+MAX_SCAN_PAGES = 5
+SCAN_LOCK = threading.Lock()
+SCAN_PROC: subprocess.Popen | None = None
+SCAN_CANCELLED = False
+SCANS: list[dict] = []
+
 SESSIONS: dict[str, dict] = {}
 FAILED_LOGINS: dict[str, list[float]] = {}
 MAX_FAILED_LOGINS = 5
@@ -72,25 +82,144 @@ def get_cups_env() -> dict:
     return env
 
 
-def check_auth(headers) -> str | None:
+def check_auth(headers, query: dict | None = None) -> str | None:
     prune_sessions()
+    token = ""
     auth = headers.get("Authorization", "")
-    if not auth.startswith("Bearer "):
+    if auth.startswith("Bearer "):
+        token = auth[7:].strip()
+    elif query and "token" in query and query["token"]:
+        token = str(query["token"][0]).strip()
+    if not token:
         return None
-    token = auth[7:].strip()
     info = SESSIONS.get(token)
     if not info or info["exp"] < time.time():
         return None
     return token
 
 
+def jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    """Read width/height from a JPEG byte buffer without external libraries."""
+    i = 2
+    n = len(data)
+    while i < n:
+        if data[i] != 0xFF:
+            break
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9):
+            continue
+        if i + 2 > n:
+            break
+        seg_len = struct.unpack(">H", data[i : i + 2])[0]
+        if marker in (0xC0, 0xC1, 0xC2):
+            if i + 7 <= n:
+                h, w = struct.unpack(">HH", data[i + 3 : i + 7])
+                return w, h
+            break
+        i += seg_len
+    return 2480, 3508
+
+
+def build_pdf_from_jpegs(pages: list[tuple[bytes, bool]]) -> bytes:
+    """Pure-Python multi-page A4 PDF builder embedding JPEG streams directly (DCTDecode)."""
+    page_w, page_h = 595.28, 841.89  # A4 in points
+    objects: list[bytes] = []
+
+    def add_obj(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    # Reserve object 1 (Catalog) and 2 (Pages)
+    objects.append(b"")
+    objects.append(b"")
+    page_ids: list[int] = []
+
+    for jpg, is_color in pages:
+        w, h = jpeg_dimensions(jpg)
+        cspace = b"/DeviceRGB" if is_color else b"/DeviceGray"
+        img_header = (
+            f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} "
+            f"/ColorSpace {cspace.decode()} /BitsPerComponent 8 "
+            f"/Filter /DCTDecode /Length {len(jpg)} >>\nstream\n"
+        ).encode("ascii")
+        img_id = add_obj(img_header + jpg + b"\nendstream")
+
+        content = f"q {page_w:.2f} 0 0 {page_h:.2f} 0 0 cm /Im0 Do Q\n".encode("ascii")
+        content_id = add_obj(
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"endstream"
+        )
+
+        page_id = add_obj(
+            (
+                f"<< /Type /Page /Parent 2 0 R "
+                f"/MediaBox [0 0 {page_w:.2f} {page_h:.2f}] "
+                f"/Resources << /XObject << /Im0 {img_id} 0 R >> >> "
+                f"/Contents {content_id} 0 R >>"
+            ).encode("ascii")
+        )
+        page_ids.append(page_id)
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
+
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for idx, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{idx} 0 obj\n".encode("ascii"))
+        out.extend(body)
+        out.extend(b"\nendobj\n")
+
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    return bytes(out)
+
+
+def is_ricoh_usb_connected() -> bool:
+    """Check Linux sysfs for Ricoh SP 210SU (05ca:044f) without disturbing active USB transfers."""
+    usb_root = Path("/sys/bus/usb/devices")
+    if not usb_root.is_dir():
+        return True  # Non-Linux dev host: fall back to CUPS state
+    try:
+        for dev in usb_root.iterdir():
+            vid_file = dev / "idVendor"
+            pid_file = dev / "idProduct"
+            if vid_file.is_file() and pid_file.is_file():
+                vid = vid_file.read_text(encoding="ascii", errors="ignore").strip().lower()
+                pid = pid_file.read_text(encoding="ascii", errors="ignore").strip().lower()
+                if vid == "05ca" and pid == "044f":
+                    return True
+    except OSError:
+        return True
+    return False
+
+
 def get_printer_status() -> dict:
     env = get_cups_env()
+    usb_connected = is_ricoh_usb_connected()
     status = {
         "printer": PRINTER_NAME,
         "state": "unknown",
         "message": "Unable to query CUPS",
         "accepting": False,
+        "usbConnected": usb_connected,
+        "scanning": SCAN_LOCK.locked(),
+        "paused": False,
         "jobs": [],
     }
     try:
@@ -102,13 +231,28 @@ def get_printer_status() -> dict:
             timeout=5,
         )
         out = (res.stdout + " " + res.stderr).strip()
-        if "idle" in out.lower():
-            status["state"] = "idle"
-        elif "printing" in out.lower():
-            status["state"] = "printing"
-        elif "disabled" in out.lower():
+        lower = out.lower()
+        if "disabled" in lower or "paused" in lower:
             status["state"] = "offline"
-        status["message"] = out.splitlines()[0] if out else "Ready"
+            status["paused"] = True
+            status["message"] = out.splitlines()[0] if out else "Queue paused"
+        elif SCAN_LOCK.locked():
+            status["state"] = "scanning"
+            status["message"] = "Scanning document from flatbed glass…"
+        elif not usb_connected:
+            status["state"] = "offline"
+            status["message"] = "Printer is powered off or unplugged (USB not detected)."
+        elif "printing" in lower:
+            status["state"] = "printing"
+            status["message"] = out.splitlines()[0] if out else "Printing…"
+        elif "warming" in lower:
+            status["state"] = "warming"
+            status["message"] = "Warming up…"
+        elif "idle" in lower:
+            status["state"] = "idle"
+            status["message"] = "Ready — Ricoh SP 210SU connected over USB."
+        else:
+            status["message"] = out.splitlines()[0] if out else "Ready"
 
         acc = subprocess.run(
             ["lpstat", "-a", PRINTER_NAME],
@@ -154,7 +298,6 @@ def get_printer_status() -> dict:
                     }
                 )
         status["jobs"] = parsed_jobs
-        status["paused"] = status["state"] == "offline"
     except FileNotFoundError:
         status["state"] = "demo"
         status["message"] = "CUPS client (lpstat) not installed on this host"
@@ -181,12 +324,33 @@ class PrintPortalHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
         if parsed.path == "/api/health":
             return self.send_json(200, {"ok": True})
         if parsed.path == "/api/status":
-            if not check_auth(self.headers):
+            if not check_auth(self.headers, query):
                 return self.send_json(401, {"error": "Unauthorized"})
             return self.send_json(200, get_printer_status())
+        if parsed.path == "/api/scans":
+            if not check_auth(self.headers, query):
+                return self.send_json(401, {"error": "Unauthorized"})
+            return self.send_json(
+                200,
+                {
+                    "pages": SCANS,
+                    "maxPages": MAX_SCAN_PAGES,
+                    "scanning": SCAN_LOCK.locked(),
+                },
+            )
+        if parsed.path == "/api/scans/pdf":
+            if not check_auth(self.headers, query):
+                return self.send_json(401, {"error": "Unauthorized"})
+            return self.handle_download_pdf()
+        m_jpg = re.fullmatch(r"/api/scans/([a-f0-9]{12})/jpg", parsed.path)
+        if m_jpg:
+            if not check_auth(self.headers, query):
+                return self.send_json(401, {"error": "Unauthorized"})
+            return self.handle_download_jpg(m_jpg.group(1), download=query.get("dl", ["0"])[0] == "1")
         return self.serve_static(parsed.path)
 
     def do_POST(self) -> None:
@@ -214,6 +378,22 @@ class PrintPortalHandler(BaseHTTPRequestHandler):
             if not check_auth(self.headers):
                 return self.send_json(401, {"error": "Unauthorized"})
             return self.handle_resume_printer()
+        if parsed.path == "/api/scan":
+            if not check_auth(self.headers):
+                return self.send_json(401, {"error": "Unauthorized"})
+            return self.handle_scan()
+        if parsed.path == "/api/scan/stop":
+            if not check_auth(self.headers):
+                return self.send_json(401, {"error": "Unauthorized"})
+            return self.handle_stop_scan()
+        if parsed.path == "/api/scans/delete":
+            if not check_auth(self.headers):
+                return self.send_json(401, {"error": "Unauthorized"})
+            return self.handle_delete_scan()
+        if parsed.path == "/api/scans/clear":
+            if not check_auth(self.headers):
+                return self.send_json(401, {"error": "Unauthorized"})
+            return self.handle_clear_scans()
         return self.send_json(404, {"error": "Not found"})
 
     def handle_login(self) -> None:
@@ -304,6 +484,145 @@ class PrintPortalHandler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True, "message": f"{PRINTER_NAME} resumed."})
         except Exception as exc:
             return self.send_json(500, {"error": str(exc)})
+
+    def handle_scan(self) -> None:
+        global SCAN_PROC, SCAN_CANCELLED
+        if len(SCANS) >= MAX_SCAN_PAGES:
+            return self.send_json(
+                400,
+                {
+                    "error": f"Batch full ({MAX_SCAN_PAGES}/{MAX_SCAN_PAGES} pages). "
+                    "Download as PDF/JPEG or clear to start a new document."
+                },
+            )
+        if not SCAN_LOCK.acquire(blocking=False):
+            return self.send_json(409, {"error": "A scan is already in progress. Please wait."})
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(min(length, 2048)) if length > 0 else b"{}"
+            data = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            data = {}
+
+        mode = "gray" if str(data.get("mode", "color")).lower() in ("gray", "grey") else "color"
+        dpi = 600 if str(data.get("dpi", "300")) == "600" else 300
+        scan_id = secrets.token_hex(6)
+        SCAN_DIR.mkdir(parents=True, exist_ok=True)
+        out_path = SCAN_DIR / f"{scan_id}.jpg"
+        SCAN_CANCELLED = False
+
+        try:
+            if not Path(SCAN_BIN).is_file():
+                return self.send_json(500, {"error": f"Scanner binary not found at {SCAN_BIN}"})
+            SCAN_PROC = subprocess.Popen(
+                [SCAN_BIN, str(out_path), mode, str(dpi), "85"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            stdout, stderr = SCAN_PROC.communicate(timeout=120)
+            rc = SCAN_PROC.returncode
+            if SCAN_CANCELLED:
+                out_path.unlink(missing_ok=True)
+                return self.send_json(200, {"ok": False, "cancelled": True, "error": "Scan stopped by user."})
+            if rc != 0 or not out_path.is_file():
+                out_path.unlink(missing_ok=True)
+                err = (stderr or stdout or "Scan failed").strip()
+                return self.send_json(500, {"error": err})
+
+            entry = {
+                "id": scan_id,
+                "mode": mode,
+                "dpi": dpi,
+                "size": out_path.stat().st_size,
+                "created": time.strftime("%H:%M:%S"),
+            }
+            SCANS.append(entry)
+            return self.send_json(200, {"ok": True, "page": entry, "pages": SCANS, "maxPages": MAX_SCAN_PAGES})
+        except subprocess.TimeoutExpired:
+            if SCAN_PROC:
+                SCAN_PROC.kill()
+                SCAN_PROC.communicate()
+            out_path.unlink(missing_ok=True)
+            return self.send_json(504, {"error": "Scan timed out."})
+        except Exception as exc:
+            out_path.unlink(missing_ok=True)
+            return self.send_json(500, {"error": str(exc)})
+        finally:
+            SCAN_PROC = None
+            SCAN_LOCK.release()
+
+    def handle_stop_scan(self) -> None:
+        global SCAN_CANCELLED
+        proc = SCAN_PROC
+        if not proc or proc.poll() is not None:
+            return self.send_json(200, {"ok": True, "message": "No active scan to stop."})
+        SCAN_CANCELLED = True
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        except OSError:
+            pass
+        return self.send_json(200, {"ok": True, "message": "Scan stopped."})
+
+    def handle_download_jpg(self, scan_id: str, download: bool = False) -> None:
+        entry = next((p for p in SCANS if p["id"] == scan_id), None)
+        path = SCAN_DIR / f"{scan_id}.jpg"
+        if not entry or not path.is_file():
+            return self.send_json(404, {"error": "Scan not found"})
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if download:
+            idx = SCANS.index(entry) + 1
+            self.send_header("Content-Disposition", f'attachment; filename="scan_page_{idx}.jpg"')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_download_pdf(self) -> None:
+        if not SCANS:
+            return self.send_json(404, {"error": "No scanned pages available."})
+        pages: list[tuple[bytes, bool]] = []
+        for entry in SCANS:
+            path = SCAN_DIR / f"{entry['id']}.jpg"
+            if path.is_file():
+                pages.append((path.read_bytes(), entry.get("mode") != "gray"))
+        if not pages:
+            return self.send_json(404, {"error": "Scanned files missing."})
+        pdf_bytes = build_pdf_from_jpegs(pages)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/pdf")
+        self.send_header("Content-Length", str(len(pdf_bytes)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Disposition", f'attachment; filename="scan_{len(pages)}pages.pdf"')
+        self.end_headers()
+        self.wfile.write(pdf_bytes)
+
+    def handle_delete_scan(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(min(length, 1024)).decode("utf-8"))
+            scan_id = str(data.get("id", "")).strip()
+        except Exception:
+            return self.send_json(400, {"error": "Invalid JSON body"})
+        idx = next((i for i, p in enumerate(SCANS) if p["id"] == scan_id), None)
+        if idx is None:
+            return self.send_json(404, {"error": "Scan not found"})
+        SCANS.pop(idx)
+        (SCAN_DIR / f"{scan_id}.jpg").unlink(missing_ok=True)
+        return self.send_json(200, {"ok": True, "pages": SCANS, "maxPages": MAX_SCAN_PAGES})
+
+    def handle_clear_scans(self) -> None:
+        for entry in list(SCANS):
+            (SCAN_DIR / f"{entry['id']}.jpg").unlink(missing_ok=True)
+        SCANS.clear()
+        return self.send_json(200, {"ok": True, "pages": [], "maxPages": MAX_SCAN_PAGES})
 
     def handle_print(self) -> None:
         try:
@@ -463,7 +782,30 @@ class TLSThreadingHTTPServer(ThreadingHTTPServer):
         super().process_request_thread(request, client_address)
 
 
+def load_existing_scans() -> None:
+    if not SCAN_DIR.is_dir():
+        return
+    for p in sorted(SCAN_DIR.glob("*.jpg"), key=lambda x: x.stat().st_mtime):
+        scan_id = p.stem
+        if not re.fullmatch(r"[a-f0-9]{12}", scan_id):
+            continue
+        if any(e["id"] == scan_id for e in SCANS):
+            continue
+        if len(SCANS) >= MAX_SCAN_PAGES:
+            break
+        SCANS.append(
+            {
+                "id": scan_id,
+                "mode": "color",
+                "dpi": 300,
+                "size": p.stat().st_size,
+                "created": time.strftime("%H:%M:%S", time.localtime(p.stat().st_mtime)),
+            }
+        )
+
+
 def main() -> None:
+    load_existing_scans()
     if not PRINT_PASSWORD:
         print("WARNING: PRINT_PASSWORD is empty. Set it in server/.env before exposing the portal.")
     server = TLSThreadingHTTPServer((HOST, PORT), PrintPortalHandler)
